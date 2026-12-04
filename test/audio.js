@@ -29,7 +29,7 @@ function fixture() {
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
     '-f', 'lavfi', '-i', 'sine=frequency=1600:sample_rate=48000',
     '-t', '40', '-map', '0:v', '-map', '1:a', '-map', '2:a',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k',
+    '-c:v', process.env.H264 || 'libopenh264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k',
     '-metadata:s:a:0', 'language=eng', '-metadata:s:a:0', 'title=English',
     '-metadata:s:a:1', 'language=chi', '-metadata:s:a:1', 'title=Chinese',
     '-disposition:a:0', 'default', MKV]);

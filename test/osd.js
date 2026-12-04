@@ -26,7 +26,7 @@ let slowMs = 0;              // delays /torrents so a session can be held on its
 
 function fixture() {
   fs.mkdirSync(TMP, { recursive: true });
-  const common = ['-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k'];
+  const common = ['-c:v', process.env.H264 || 'libopenh264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k'];
   if (!fs.existsSync(ONE)) execFileSync('ffmpeg', ['-y', '-v', 'error',
     '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25',
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',

@@ -26,6 +26,9 @@
   var subItems = [];       /* rows in the panel: {kind:'off'|'saved'|'search'|'result'|'delay-'|'delay+'|'head', ...} */
   var subResults = null;   /* last search results for this file */
   var subBusy = false;
+  /* embedded subtitles (drawn by the TV, see embsubs.js): tracks of the current file, the one shown */
+  var embTracks = [], embCur = null, embWant = null;
+  var EMB_LANG_KEY = 'torr.embLang';   /* {lang, title, forced} picked last, for the next file */
   /* dead-block detection: the swarm has no seeder and the player has been waiting on data that
    * nobody delivers. stallSince = when `waiting` started (0 = playing fine); dead = what /cache said
    * about the first missing piece ahead of the reader, set once the stall is confirmed.
@@ -165,13 +168,15 @@
   function subMem() { try { return JSON.parse(window.localStorage.getItem(SUB_KEY()) || '{}') || {}; } catch (e) { return {}; } }
   function subRemember() {
     var m = subMem(), sl = Subs.slots();
-    if (!sl[0] && !sl[1]) m[index] = { off: true };
+    if (embCur) m[index] = { emb: { lang: embCur.lang, title: embCur.title, forced: embCur.forced } };
+    else if (!sl[0] && !sl[1]) m[index] = { off: true };
     else m[index] = { slots: [sl[0] ? { url: sl[0].url, name: sl[0].name, label: sl[0].label } : null, sl[1] ? { url: sl[1].url, name: sl[1].name, label: sl[1].label } : null], offset: Subs.offset() };
     try { window.localStorage.setItem(SUB_KEY(), JSON.stringify(m)); } catch (e) { /* ignore */ }
   }
   function subName(s) { return s ? (s.label || s.name || '字幕') : ''; }
   function renderSubBadge() {
     var el = $('osd-sub'), sl = Subs.slots();
+    if (embCur) { el.textContent = '内嵌 · ' + embCur.label; UI.removeClass(el, 'hidden'); return; }
     if (!sl[0] && !sl[1]) { UI.addClass(el, 'hidden'); el.textContent = ''; return; }
     var t = sl[0] ? subName(sl[0]) : '';
     if (sl[1]) t += (t ? ' + ' : '') + subName(sl[1]);
@@ -181,11 +186,13 @@
   }
   function subAnnounce() {
     var sl = Subs.slots();
-    if (!sl[0] && !sl[1]) setState('字幕：关闭', true);
+    if (embCur) setState('字幕：内嵌 · ' + embCur.label, true);
+    else if (!sl[0] && !sl[1]) setState('字幕：关闭', true);
     else setState('字幕：' + subName(sl[0] || sl[1]) + (sl[0] && sl[1] ? ' + ' + subName(sl[1]) : ''), true);
     showOsd(false);
   }
   function subLoad(n, sub, announce) {
+    if (embCur) embOffQuiet();
     return Subs.load(n, sub).then(function (cnt) {
       if (!active || Subs.current(n) !== sub) return cnt;
       subRemember();
@@ -211,15 +218,58 @@
     var n = !Subs.current(0) ? 0 : 1;
     return subLoad(n, sub, true);
   }
-  function subOff() { Subs.clear(); subRemember(); renderSubBadge(); subAnnounce(); }
+  function subOff() { embOffQuiet(); Subs.clear(); subRemember(); renderSubBadge(); subAnnounce(); }
+
+  /* ---- embedded subtitles ---- */
+  function embOffQuiet() { if (embCur) { embCur = null; EmbSubs.off(video); } }
+  function embSelect(t, announce) {
+    Subs.clear();
+    embCur = t;
+    renderSubBadge();
+    return EmbSubs.select(video, t.n).then(function () {
+      if (!active || embCur !== t) return;
+      subRemember();
+      try { window.localStorage.setItem(EMB_LANG_KEY, JSON.stringify({ lang: t.lang, title: t.title, forced: t.forced })); } catch (e) { /* ignore */ }
+      if (announce) subAnnounce();
+    }, function (err) {
+      if (embCur === t) { embCur = null; renderSubBadge(); }
+      if (announce) { setState('内嵌字幕打开失败：' + err.message, true); showOsd(false); }
+    });
+  }
+  /* the pipeline exists after loadedmetadata: pick what memory or the last language asks for */
+  function embApply() {
+    if (!embWant || !embTracks.length) return;
+    var t = EmbSubs.match(embTracks, embWant);
+    embWant = null;
+    if (t && !Subs.active()) embSelect(t, false);
+  }
+  function embLoad() {
+    var myHash = hash, myIndex = index;
+    embTracks = [];
+    EmbSubs.list(hash, index).then(function (tr) {
+      if (!active || hash !== myHash || index !== myIndex) return;
+      embTracks = tr || [];
+      if (video.readyState >= 1) embApply();
+      if (subPanel) renderSubPanel(subSaved, focusedSubKind(), focusedSubUrl());
+    });
+  }
   function subSetOffset(v) { Subs.setOffset(v); subRemember(); renderSubBadge(); }
   /* On a new file: restore what was chosen before; nothing chosen yet but the sidecar has subtitles
    * for it (phone uploaded) -> take the newest one as primary. */
   function subAutoLoad() {
-    Subs.clear(); Subs.setOffset(0); renderSubBadge();
-    if (!API.subsEnabled()) return;
+    Subs.clear(); Subs.setOffset(0);
+    embCur = null; embWant = null;
+    renderSubBadge();
     var m = subMem()[index];
+    embLoad();
+    if (m && m.emb) { embWant = m.emb; return; }
     if (m && m.off) return;
+    if (!m) {
+      /* nothing chosen for this file: the language picked last time on an embedded track, if any.
+       * External subtitles saved for the file (phone upload) still win below. */
+      try { embWant = JSON.parse(window.localStorage.getItem(EMB_LANG_KEY) || 'null'); } catch (e) { embWant = null; }
+    }
+    if (!API.subsEnabled()) return;
     if (m && (m.slots || m.url)) {
       var sl = m.slots || [{ url: m.url, name: m.name, label: m.label }, null];   /* 0.3.0 single-slot format */
       Subs.setOffset(m.offset || 0);
@@ -230,6 +280,7 @@
     var myIndex = index;
     API.subsList(hash, index).then(function (r) {
       if (!active || index !== myIndex || !r || !r.subs || !r.subs.length) return;
+      embWant = null;
       subLoad(0, r.subs[r.subs.length - 1], false);
     }, function () {});
   }
@@ -260,7 +311,14 @@
     var sl = Subs.slots();
     var any = !!(sl[0] || sl[1]);
     function add(item, el) { subItems.push(item); inner.appendChild(el); }
-    add({ kind: 'off' }, subRow('off', '关闭字幕', { current: !any }));
+    add({ kind: 'off' }, subRow('off', '关闭字幕', { current: !any && !embCur }));
+    if (embTracks.length) {
+      add({ kind: 'head' }, subRow('head', EmbSubs.supported() ? '视频自带（' + embTracks.length + '）· 由电视显示，不能调延迟或双字幕' : '视频自带（' + embTracks.length + '）· 此设备不支持'));
+      for (var e = 0; e < embTracks.length; e++) {
+        var et = embTracks[e], on = !!embCur && embCur.n === et.n;
+        add({ kind: 'emb', emb: et }, subRow('emb', et.label, { mark: on ? '✓' : '', tag: et.image ? '图片' : '', dim: et.lang && et.title ? et.lang : '', current: on }));
+      }
+    }
     if (saved.length) add({ kind: 'head' }, subRow('head', any && sl[0] && sl[1] ? '已选两条（下 + 上）· 再按一次取消' : '可选两条：第一条在下、第二条在上'));
     for (var i = 0; i < saved.length; i++) {
       var sv = saved[i], si = slotOf(sv.url);
@@ -286,6 +344,7 @@
     var start = 0;
     for (var j = 0; j < subItems.length; j++) {
       if (focusUrl && subItems[j].kind === 'saved' && subItems[j].sub.url === focusUrl) { start = j; break; }
+      if (focusUrl && subItems[j].kind === 'emb' && 'emb:' + subItems[j].emb.n === focusUrl) { start = j; break; }
       if (!focusUrl && subItems[j].kind === focusKind) { start = j; break; }
     }
     App.setZones([{
@@ -304,6 +363,12 @@
     if (!it || subBusy) return;
     switch (it.kind) {
       case 'off': subOff(); closeSubPanel(); break;
+      case 'emb':
+        if (!EmbSubs.supported()) { subMsg('此设备不支持显示视频自带字幕'); break; }
+        if (embCur && embCur.n === it.emb.n) { subOff(); renderSubPanel(subSaved, 'emb', 'emb:' + it.emb.n); break; }
+        subBusy = true;
+        embSelect(it.emb, true).then(function () { subBusy = false; if (subPanel) renderSubPanel(subSaved, 'emb', 'emb:' + it.emb.n); });
+        break;
       case 'saved':
         subBusy = true;
         subToggle(it.sub).then(function () { subBusy = false; if (subPanel) renderSubPanel(subSaved, 'saved', it.sub.url); }, function () { subBusy = false; });
@@ -354,7 +419,7 @@
     });
   }
   function openSubPanel(focusKind) {
-    if (!API.subsEnabled()) { setState('未配置字幕服务', true); showOsd(false); return; }
+    if (!API.subsEnabled() && !embTracks.length) { setState('没有可用的字幕', true); showOsd(false); return; }
     var f = current();
     subPanel = true;
     osdFocus = true;
@@ -362,11 +427,12 @@
     UI.removeClass($('osd-subs'), 'hidden');
     showOsd(true);
     if (!focusKind) subMsg('');
-    renderSubPanel(subSaved, focusKind || 'off');
+    renderSubPanel(subSaved, focusKind || (embCur ? 'emb' : 'off'), embCur && !focusKind ? 'emb:' + embCur.n : '');
+    if (!API.subsEnabled()) return;
     API.subsList(hash, index).then(function (r) {
       if (!subPanel) return;
       subSaved = (r && r.subs) || [];
-      renderSubPanel(subSaved, focusKind || (Subs.active() ? 'saved' : 'off'), focusKind ? '' : (Subs.slots()[0] || {}).url);
+      renderSubPanel(subSaved, focusKind || (Subs.active() ? 'saved' : embCur ? 'emb' : 'off'), focusKind ? '' : embCur ? 'emb:' + embCur.n : (Subs.slots()[0] || {}).url);
     }, function (err) { if (subPanel) subMsg('读取已有字幕失败：' + err.message); });
   }
   function closeSubPanel() {
@@ -531,6 +597,7 @@
     subResults = null;
     subSaved = [];
     if (subPanel) closeSubPanel();
+    embOffQuiet();
     subAutoLoad();
     setState('加载中…');
     var url = API.streamUrl(hash, index, shortName(files[i].path));
@@ -602,6 +669,7 @@
       pendingSeek = 0;
       updateTime();
       applyPreferredAudio();
+      embApply();
     }, false);
     video.addEventListener('playing', function () { clearStall(); setState(''); startSaveTimer(); }, false);
     video.addEventListener('waiting', function () { if (!dead) setState('缓冲中…'); if (!stallSince) stallSince = Date.now(); }, false);
@@ -682,7 +750,7 @@
     return false;
   }
   function focusedSubKind() { var c = Nav.current(); var it = c && c.el ? itemOf(c.el) : null; return it ? it.kind : 'off'; }
-  function focusedSubUrl() { var c = Nav.current(); var it = c && c.el ? itemOf(c.el) : null; return it && it.kind === 'saved' ? it.sub.url : ''; }
+  function focusedSubUrl() { var c = Nav.current(); var it = c && c.el ? itemOf(c.el) : null; return it && it.kind === 'saved' ? it.sub.url : it && it.kind === 'emb' ? 'emb:' + it.emb.n : ''; }
   function onKeyUp(e) { var code = e.keyCode || e.which; if (code === 37 || code === 39) stopSeekHold(); }
 
   /* Entering from the phone ("play" message) only carries hash+index: fetch the file list first. */
@@ -734,6 +802,7 @@
       });
     },
     leave: function () {
+      if (embCur && video) { EmbSubs.off(video); embCur = null; }
       active = false;
       stopSeekHold();
       stopSaveTimer();
@@ -749,6 +818,8 @@
       UI.addClass($('osd-audio'), 'hidden');
       audioN = 0;
       if (subPanel) { subPanel = false; UI.addClass($('osd-subs'), 'hidden'); }
+      if (embCur) { EmbSubs.off(video); embCur = null; }
+      embTracks = []; embWant = null;
       Subs.clear();
       renderSubBadge();
       subResults = null;
@@ -757,6 +828,7 @@
       stallSince = 0; dead = null; probe = null; errStall = false;
     },
     stall: function () { return { since: stallSince, dead: dead, probe: probe, errStall: errStall, retried: retried, seeders: lastSeeders, state: $('osd-state').textContent }; },
+    embedded: function () { return { tracks: embTracks.map(function (t) { return { n: t.n, label: t.label, lang: t.lang }; }), current: embCur ? embCur.n : -1 }; },
     subtitle: function () { var sl = Subs.slots(); return { current: sl[0], second: sl[1], offset: Subs.offset(), cues: Subs.count(0), cues2: Subs.count(1), panel: subPanel, items: subItems.length, text: $('subtitle').textContent, text2: $('subtitle2').textContent }; },
     openSubs: function () { openSubPanel(); },
     audioTracks: function () { var t = audioTracks(), out = []; if (t) for (var i = 0; i < t.length; i++) out.push({ language: t[i].language || '', label: t[i].label || '', enabled: !!t[i].enabled, name: trackName(t[i], i) }); return out; },

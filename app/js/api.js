@@ -125,6 +125,9 @@ var API = (function () {
 
   function echo() { return request('GET', TS + '/echo', null, 5000); }
 
+  /* ffprobe of one file (TorrServer GET /ffp/<hash>/<id>): streams with codec_type/tags/disposition */
+  function ffprobe(hash, index) { return request('GET', TS + '/ffp/' + encodeURIComponent(hash) + '/' + index, null, 20000); }
+
   /* ---- sidecar ---- */
   /* Always ask the sidecar: on the TV (file://) the addresses are baked in, but /config also says
    * whether subtitles are available. Falls back to the baked-in TorrServer if the sidecar is down. */
@@ -165,7 +168,7 @@ var API = (function () {
     list: list, get: get, getFull: getFull, wake: wake, add: add, remove: remove, drop: drop, viewedList: viewedList, viewedSet: viewedSet,
     precacheStop: precacheStop,
     cache: cache, health: health,
-    streamUrl: streamUrl, echo: echo,
+    streamUrl: streamUrl, echo: echo, ffprobe: ffprobe,
     config: config, remoteNew: remoteNew, remotePoll: remotePoll, remoteState: remoteState, remoteQr: remoteQr,
     subsList: subsList, subsSearch: subsSearch, subsFetch: subsFetch, subsDelete: subsDelete, subsText: subsText,
     subsEnabled: function () { return !!subsInfo.enabled; }, subsSources: function () { return subsInfo.sources || []; },
