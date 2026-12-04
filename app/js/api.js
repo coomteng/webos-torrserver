@@ -158,7 +158,13 @@ var API = (function () {
     return request('POST', SIDECAR + '/subs/fetch', { hash: hash, index: index, src: res.src, id: res.id, video: video }, 95000);
   }
   function subsDelete(hash, index, n) { return request('POST', SIDECAR + '/subs/delete', { hash: hash, index: index, n: n }, 8000); }
-  function subsText(url) { return requestText(/^https?:/.test(url) ? url : SIDECAR + url, 15000); }
+  /* Saved-subtitle URLs are server-relative and already carry the sidecar's base path
+   * ("/tr/subs/..." inside TorrServer), so they resolve against the sidecar's origin only. */
+  function subsText(url) {
+    if (/^https?:/.test(url)) return requestText(url, 15000);
+    var origin = (/^(https?:\/\/[^\/]+)/.exec(SIDECAR) || [])[1] || '';
+    return requestText(origin + url, 15000);
+  }
   function remoteNew(id) { return request('POST', SIDECAR + '/remote/new', { id: id || '' }, 8000); }
   function remotePoll(id, since) { return request('GET', SIDECAR + '/remote/' + id + '/poll?since=' + (since || 0), null, 32000); }
   function remoteState(id, st) { return request('POST', SIDECAR + '/remote/' + id + '/state', st, 8000); }
