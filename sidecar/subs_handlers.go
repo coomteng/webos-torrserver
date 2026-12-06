@@ -2,6 +2,7 @@ package torrremote
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,9 +22,12 @@ import (
 // converts everything to UTF-8 WebVTT and serves it; the TV fetches the .vtt and draws it itself.
 //
 //   GET  /subs/search?q=<text>|file=<release name>      -> {query, results:[subs.Result]}
+//        with file=, or q= plus video=<release name>: each result carries match (how well its
+//        names fit that video, see subs.Match) and the results are ordered best fit first
 //   GET  /subs/list?hash=&index=                         -> {subs:[subs.Saved]}
 //   POST /subs/fetch {hash,index,src,id,file?,video?}    -> {sub: subs.Saved}  (download + convert + store)
 //   POST /subs/upload?hash=&index=&name=   (raw body)    -> {sub: subs.Saved}  (.srt/.ass/.vtt/.zip ≤ 5 MB)
+//        a stored subtitle carries timing (do its cue times fit the video, see subs.Timing)
 //   POST /subs/delete {hash,index,n}                     -> {ok}
 //   GET  /subs/<hash>/<index>/<n>.vtt                    -> text/vtt
 
@@ -112,6 +116,21 @@ func (a *App) subsGet(w http.ResponseWriter, r *http.Request, p string) {
 			sendError(w, r, 502, strings.Join(errs, "; "))
 			return
 		}
+		// the video the subtitle is for: the file searched by, or named beside a typed query
+		video := q.Get("video")
+		if video == "" {
+			video = q.Get("file")
+		}
+		if video != "" {
+			// sources cache their results: do not write into the shared slice
+			all = append([]subs.Result(nil), all...)
+			for i := range all {
+				if m := subs.MatchName(video, all[i].Title, all[i].Files); m.Level != "" {
+					all[i].Match = &m
+				}
+			}
+			subs.SortByMatch(all)
+		}
 		sendJSON(w, r, 200, map[string]interface{}{"query": text, "results": all, "errors": errs})
 	case p == "/subs/list":
 		hash, index := strings.ToLower(q.Get("hash")), atoi(q.Get("index"), -1)
@@ -158,7 +177,7 @@ func (a *App) subsPost(w http.ResponseWriter, r *http.Request, p string) {
 			sendError(w, r, 400, "empty body or larger than 5 MB")
 			return
 		}
-		rec, err := a.subs.add(hash, index, name, "upload", data, q.Get("video"))
+		rec, err := a.subs.add(hash, index, name, "upload", data, q.Get("video"), a.filmSecs(r.Context(), hash, index))
 		if err != nil {
 			sendError(w, r, 400, err.Error())
 			return
@@ -218,7 +237,7 @@ func (a *App) subsPost(w http.ResponseWriter, r *http.Request, p string) {
 			sendError(w, r, 502, err.Error())
 			return
 		}
-		rec, err := a.subs.add(hash, index, chosen.Name, src.Name(), data, str(body["video"]))
+		rec, err := a.subs.add(hash, index, chosen.Name, src.Name(), data, str(body["video"]), a.filmSecs(ctx, hash, index))
 		if err != nil {
 			sendError(w, r, 400, err.Error())
 			return
@@ -236,8 +255,47 @@ func (a *App) subsPost(w http.ResponseWriter, r *http.Request, p string) {
 	}
 }
 
+// filmSecsTimeout bounds the ffprobe call: it reads the file's header, which a torrent that
+// has not downloaded it yet cannot give quickly. Adding the subtitle does not wait longer.
+const filmSecsTimeout = 8 * time.Second
+
+// filmSecs asks TorrServer how long the video is (GET /ffp/<hash>/<index>); 0 when it
+// cannot tell, in which case the subtitle's timing is checked without it.
+func (a *App) filmSecs(ctx context.Context, hash string, index int) float64 {
+	base := a.cfg.InternalTorrServer
+	if a.cfg.InternalTorrServerFunc != nil {
+		if u := strings.TrimRight(a.cfg.InternalTorrServerFunc(), "/"); u != "" {
+			base = u
+		}
+	}
+	if base == "" || len(hash) != 40 || index < 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, filmSecsTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/ffp/%s/%d", base, hash, index), nil)
+	if err != nil {
+		return 0
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	var probe struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&probe) != nil {
+		return 0
+	}
+	secs, _ := strconv.ParseFloat(probe.Format.Duration, 64)
+	return secs
+}
+
 // add expands archives, picks the best member for the video and stores it converted.
-func (s *Subs) add(hash string, index int, name, src string, data []byte, video string) (subs.Saved, error) {
+func (s *Subs) add(hash string, index int, name, src string, data []byte, video string, filmSecs float64) (subs.Saved, error) {
 	entries := subs.Expand(name, data)
 	best := subs.Pick(entries, video)
 	if best == nil {
@@ -246,5 +304,5 @@ func (s *Subs) add(hash string, index int, name, src string, data []byte, video 
 	if best.Name == "" {
 		best.Name = "subtitle"
 	}
-	return s.store.Add(hash, index, best.Name, src, best.Data)
+	return s.store.Add(hash, index, best.Name, src, best.Data, filmSecs)
 }

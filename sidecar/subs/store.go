@@ -23,6 +23,9 @@ type Saved struct {
 	Cues   int      `json:"cues"`
 	Time   int64    `json:"time"`
 	URL    string   `json:"url"` // filled by the handler: /subs/<hash>/<index>/<n>.vtt
+	// Whether the cue times fit the video, checked when the subtitle was added; nil when
+	// there was nothing to check against (or the record predates the check).
+	Timing *Timing `json:"timing,omitempty"`
 }
 
 // Store is the on-disk subtitle cache.
@@ -65,7 +68,9 @@ func (s *Store) readMeta(d string) []Saved {
 
 // Add converts raw subtitle bytes and stores them; returns the saved record. Adding what is
 // already stored (same name, same source, same text) returns the record that is there.
-func (s *Store) Add(hash string, index int, name, src string, raw []byte) (Saved, error) {
+// filmSecs is the video's length (0: unknown); with it, or with a subtitle already kept
+// for this file to compare against, the new record carries a Timing.
+func (s *Store) Add(hash string, index int, name, src string, raw []byte, filmSecs float64) (Saved, error) {
 	d, err := s.dir(hash, index)
 	if err != nil {
 		return Saved{}, err
@@ -98,12 +103,29 @@ func (s *Store) Add(hash string, index int, name, src string, raw []byte) (Saved
 	lang := LangOf(name)
 	rec := Saved{N: n, Name: name, Lang: lang, Label: LangLabel(lang), Src: src, Format: format,
 		Cues: countCues(vtt), Time: time.Now().Unix()}
+	if timing := CheckTiming(ParseCues(vtt), filmSecs, s.reference(d, list)); timing.Level != "" {
+		rec.Timing = &timing
+	}
 	list = append(list, rec)
 	b, _ := json.Marshal(list)
 	if err := os.WriteFile(filepath.Join(d, "meta.json"), b, 0o644); err != nil {
 		return Saved{}, err
 	}
 	return rec, nil
+}
+
+// reference is the cues of a subtitle already kept in d that a new one can be lined up
+// against: the earliest one that was not itself found unfit. nil when there is none.
+func (s *Store) reference(d string, list []Saved) []Cue {
+	for _, r := range list {
+		if r.Timing != nil && (r.Timing.Level == TimingNo || r.Timing.Level == TimingUnlikely) {
+			continue
+		}
+		if vtt, err := os.ReadFile(filepath.Join(d, strconv.Itoa(r.N)+".vtt")); err == nil {
+			return ParseCues(string(vtt))
+		}
+	}
+	return nil
 }
 
 // Delete removes one saved subtitle.

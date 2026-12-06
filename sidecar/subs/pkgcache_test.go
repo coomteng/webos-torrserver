@@ -274,17 +274,17 @@ func TestASSRTDoesNotKeepGarbage(t *testing.T) {
 func TestStoreAddSameSubtitleTwiceKeepsOne(t *testing.T) {
 	s := NewStore(t.TempDir())
 	hash := "0123456789abcdef0123456789abcdef01234567"
-	a, err := s.Add(hash, 1, "x.chs.srt", "assrt", []byte(srtE1Chs))
+	a, err := s.Add(hash, 1, "x.chs.srt", "assrt", []byte(srtE1Chs), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.Add(hash, 1, "x.chs.srt", "assrt", []byte(srtE1Chs))
+	b, err := s.Add(hash, 1, "x.chs.srt", "assrt", []byte(srtE1Chs), 0)
 	if err != nil || b.N != a.N {
 		t.Fatalf("second add: #%d, %v; want #%d again", b.N, err, a.N)
 	}
 	// same name, other text (a corrected upload) is a new one; so is another source
-	c, _ := s.Add(hash, 1, "x.chs.srt", "assrt", []byte(srtE2Chs))
-	d, _ := s.Add(hash, 1, "x.chs.srt", "upload", []byte(srtE1Chs))
+	c, _ := s.Add(hash, 1, "x.chs.srt", "assrt", []byte(srtE2Chs), 0)
+	d, _ := s.Add(hash, 1, "x.chs.srt", "upload", []byte(srtE1Chs), 0)
 	if list, _ := s.List(hash, 1); len(list) != 3 || c.N != 2 || d.N != 3 {
 		t.Fatalf("list %+v", list)
 	}

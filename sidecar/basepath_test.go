@@ -65,7 +65,7 @@ func TestBasePathMount(t *testing.T) {
 
 	// subtitle URLs carry the prefix
 	rec, err := app.subs.add("0123456789abcdef0123456789abcdef01234567", 1, "x.srt", "upload",
-		[]byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), "")
+		[]byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

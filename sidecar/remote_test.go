@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -587,5 +588,157 @@ func TestSubsFetchDownloadsPackageOnce(t *testing.T) {
 	_, m := getJSON(t, srv.URL+"/subs/list?hash="+hash+"&index=1")
 	if l := m["subs"].([]interface{}); len(l) != 1 {
 		t.Fatalf("list: %v", m)
+	}
+}
+
+// ---------------------------------------------------------------- does a subtitle fit the video
+
+// fakeFFP is a TorrServer that knows one film's length (GET /ffp/<hash>/<index>).
+func fakeFFP(t *testing.T, seconds string) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/ffp/") || seconds == "" {
+			w.WriteHeader(500)
+			return
+		}
+		fmt.Fprintf(w, `{"format":{"duration":"%s"},"streams":[]}`, seconds)
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// srtOf builds an SRT with n two-second lines, the i-th starting at start(i) seconds.
+func srtOf(n int, start func(i int) float64) string {
+	var b strings.Builder
+	stamp := func(s float64) string {
+		ms := int(s*1000 + 0.5)
+		return fmt.Sprintf("%02d:%02d:%02d,%03d", ms/3600000, ms/60000%60, ms/1000%60, ms%1000)
+	}
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "%d\n%s --> %s\nline %d\n\n", i+1, stamp(start(i)), stamp(start(i)+2), i+1)
+	}
+	return b.String()
+}
+
+func uploadSub(t *testing.T, base, hash, name, srt string) map[string]interface{} {
+	t.Helper()
+	resp, err := http.Post(base+"/subs/upload?hash="+hash+"&index=1&name="+name, "application/octet-stream", strings.NewReader(srt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]interface{}
+	json.NewDecoder(resp.Body).Decode(&m)
+	if resp.StatusCode != 200 {
+		t.Fatalf("upload %s: %d %v", name, resp.StatusCode, m)
+	}
+	return m["sub"].(map[string]interface{})
+}
+
+func TestSubsSearchRanksByNameMatch(t *testing.T) {
+	_, srv, _ := newSubsTestApp(t)
+	levelOf := func(r interface{}) string {
+		m, _ := r.(map[string]interface{})["match"].(map[string]interface{})
+		if m == nil {
+			return ""
+		}
+		return m["level"].(string)
+	}
+	rank := map[string]int{"likely": 0, "maybe": 1, "": 2, "unlikely": 3, "no": 4}
+
+	// The recorded results: two name an HDRip release, two name no source at all.
+	// a WEB video: the HDRip ones go to the end
+	_, m := getJSON(t, srv.URL+"/subs/search?file=Sintel.2010.1080p.WEB-DL.x264-GRP.mkv")
+	results := m["results"].([]interface{})
+	if len(results) != 4 {
+		t.Fatalf("results %d", len(results))
+	}
+	seen := map[string]int{}
+	for i, r := range results {
+		seen[levelOf(r)]++
+		if i > 0 && rank[levelOf(results[i-1])] > rank[levelOf(r)] {
+			t.Errorf("results not ordered best first: %q before %q", levelOf(results[i-1]), levelOf(r))
+		}
+	}
+	if seen["unlikely"] != 2 || seen[""] != 2 {
+		t.Errorf("WEB video against the recorded results: levels %v, want 2 unlikely and 2 without a verdict", seen)
+	}
+	if last := results[3].(map[string]interface{})["match"].(map[string]interface{}); last["reason"] != "source" || last["sub"] != "hdrip" || last["video"] != "web" {
+		t.Errorf("last result's match: %v, want source hdrip vs web", last)
+	}
+
+	// a typed query has no file name to compare, unless the caller passes the video
+	_, m = getJSON(t, srv.URL+"/subs/search?q=Sintel+2010")
+	for _, r := range m["results"].([]interface{}) {
+		if _, has := r.(map[string]interface{})["match"]; has {
+			t.Fatalf("q= without video= must not carry a match: %v", r)
+		}
+	}
+	_, m = getJSON(t, srv.URL+"/subs/search?q=Sintel+2010&video=Sintel.2010.HDRip.XviD.AC3-ViSiON.avi")
+	results = m["results"].([]interface{})
+	if levelOf(results[0]) != "likely" || levelOf(results[1]) != "likely" || levelOf(results[2]) != "" {
+		t.Errorf("the HDRip video passed with video=: levels %q %q %q, want the two HDRip results first", levelOf(results[0]), levelOf(results[1]), levelOf(results[2]))
+	}
+	if first := results[0].(map[string]interface{})["match"].(map[string]interface{}); first["reason"] != "group" || first["sub"] != "ViSiON" {
+		t.Errorf("first result's match: %v, want the same release group ViSiON", first)
+	}
+}
+
+func TestSubsTimingIsCheckedAndKept(t *testing.T) {
+	app, srv, _ := newSubsTestApp(t)
+	ts := fakeFFP(t, "6000.5")
+	app.cfg.InternalTorrServer = ts.URL
+	hash := "0123456789abcdef0123456789abcdef01234567"
+	every20s := func(i int) float64 { return 60 + float64(i)*20 }
+	timing := func(sub map[string]interface{}) (level, reason string, secs float64) {
+		m, _ := sub["timing"].(map[string]interface{})
+		if m == nil {
+			return "", "", 0
+		}
+		secs, _ = m["secs"].(float64)
+		return m["level"].(string), m["reason"].(string), secs
+	}
+
+	// first subtitle: nothing to compare with but the film's length (last line ends at 5722 s of 6000.5)
+	first := uploadSub(t, srv.URL, hash, "first.srt", srtOf(284, every20s))
+	if l, r, _ := timing(first); l != "maybe" || r != "length" {
+		t.Fatalf("first upload: timing %v, want maybe/length", first["timing"])
+	}
+	// the same lines 5 s late: lined up against the first one
+	late := uploadSub(t, srv.URL, hash, "late.srt", srtOf(284, func(i int) float64 { return every20s(i) + 5 }))
+	if l, r, s := timing(late); l != "maybe" || r != "offset" || s != 5 {
+		t.Fatalf("5 s late: timing %v, want maybe/offset 5", late["timing"])
+	}
+	// lines that run past the end of the film
+	long := uploadSub(t, srv.URL, hash, "long.srt", srtOf(284, func(i int) float64 { return 60 + float64(i)*22 }))
+	if l, r, _ := timing(long); l != "no" || r != "longer" {
+		t.Fatalf("longer than the film: timing %v, want no/longer", long["timing"])
+	}
+	// kept with the subtitle: the list shows it again
+	_, m := getJSON(t, srv.URL+"/subs/list?hash="+hash+"&index=1")
+	list := m["subs"].([]interface{})
+	if len(list) != 3 {
+		t.Fatalf("list has %d", len(list))
+	}
+	if l, r, s := timing(list[1].(map[string]interface{})); l != "maybe" || r != "offset" || s != 5 {
+		t.Errorf("listed #2: timing %v, want maybe/offset 5", list[1].(map[string]interface{})["timing"])
+	}
+	// a subtitle that does not fit is not used as the reference for the next one
+	again := uploadSub(t, srv.URL, hash, "again.srt", srtOf(284, func(i int) float64 { return every20s(i) + 0.2 }))
+	if l, r, _ := timing(again); l != "fits" || r != "aligned" {
+		t.Errorf("in sync with #1: timing %v, want fits/aligned", again["timing"])
+	}
+}
+
+func TestSubsTimingWithoutFilmLength(t *testing.T) {
+	app, srv, _ := newSubsTestApp(t)
+	app.cfg.InternalTorrServer = fakeFFP(t, "").URL // /ffp answers 500
+	hash := "0123456789abcdef0123456789abcdef01234567"
+	sub := uploadSub(t, srv.URL, hash, "only.srt", srtOf(100, func(i int) float64 { return float64(i) * 30 }))
+	if _, has := sub["timing"]; has {
+		t.Errorf("no film length and no reference: timing %v, want none", sub["timing"])
+	}
+	if sub["cues"].(float64) != 100 {
+		t.Errorf("the upload itself must still work: %v", sub)
 	}
 }

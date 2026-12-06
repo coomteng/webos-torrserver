@@ -30,6 +30,9 @@ type Result struct {
 	Files  []string `json:"files,omitempty"` // file names inside the package, if known
 	Score  int      `json:"score"`           // votes / downloads, for ordering
 	Time   string   `json:"time,omitempty"`  // upload time as given by the source
+	// How well the names fit the video being watched; nil when the caller named no video
+	// or the names give nothing to compare.
+	Match *Match `json:"match,omitempty"`
 }
 
 // File is one downloadable subtitle file belonging to a Result.
